@@ -1,0 +1,11 @@
+build/
+logs/
+*.obj
+*.pdb
+*.iobj
+*.ipdb
+*.ilk
+*.exp
+*.lib
+.vs/
+__pycache__/
