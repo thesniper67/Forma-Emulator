@@ -1,0 +1,13 @@
+#pragma once
+
+#include <Windows.h>
+#include <cstdint>
+#include <vector>
+
+bool write_bytes(HANDLE process, uintptr_t address, const std::vector<uint8_t>& bytes,
+    DWORD protect = PAGE_READWRITE);
+
+bool verify_bytes(HANDLE process, uintptr_t address, const std::vector<uint8_t>& bytes);
+
+bool remap_section(HANDLE process, uintptr_t base, const char* section_name);
+bool remap_section_file(HANDLE process, uintptr_t base, const char* section_name);

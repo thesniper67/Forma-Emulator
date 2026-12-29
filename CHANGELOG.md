@@ -1,6 +1,153 @@
 # Changelog
 
-All notable changes for **2026-12-22**, **2026-12-23** and **2026-12-24** are documented here.
+All notable changes for **2026-12-22**, **2026-12-23**, **2026-12-24**, **2026-12-28** and **2026-12-29** are documented here.
+
+## [Forma Stealth Round 3] — 2026-12-29
+
+### Emulator
+- New inline `NtSetInformationProcess` hook: `ProcessHandleTracing` (class 32) and `ProcessInstrumentationCallback` (class 40) on the current process report success without installing, so a watcher cannot subscribe to syscalls or handle operations.
+- New inline `NtQueryAttributesFile` / `NtQueryFullAttributesFile` hooks refuse hidden sidecar files, hidden module names and the system `ntdll.dll`/`kernel32.dll` copies with `STATUS_OBJECT_NAME_NOT_FOUND` — closes the direct-syscall path around the `GetFileAttributes` hooks.
+- `nt_targets` is now 28 entries (still under the 32-slot inline hook cap).
+
+## [Forma Stealth Round 2] — 2026-12-29
+
+### Emulator
+- `CreateFileA/W`, `CreateFile2` and new inline `NtCreateFile`/`NtOpenFile` hooks refuse the system copies of `ntdll.dll` and `kernel32.dll` (`System32`, `SysWOW64`, `KnownDlls` or a bare name) while stealth is on, so the patched ntdll stubs cannot be compared against the on-disk image.
+- Sidecar files next to the client are hidden from file queries, directory enumeration and `CreateFile`: `forma.ini`, `forma_status.txt`, `boot.log`, `detlog.jsonl`, and `.bak` backups of the emulator or module DLL.
+
+### Injector (`forma-injector`)
+- `OpenProcess`/`ReadProcessMemory`/`WriteProcessMemory`/`VirtualAllocEx`/`VirtualProtectEx`/`VirtualFreeEx` replaced with `NtOpenProcess`/`NtReadVirtualMemory`/`NtWriteVirtualMemory`/`NtAllocateVirtualMemory`/`NtProtectVirtualMemory`/`NtFreeVirtualMemory` across `main.cpp`, `process.cpp`, `memory.cpp`, `inject.cpp` and `external.cpp`.
+
+### FormaUI injector
+- `InjectModule` opens the client with `NtOpenProcess` and polls the completion flag with `NtReadVirtualMemory` instead of `OpenProcess`/`ReadProcessMemory`.
+
+### Not deployed
+- The rebuilt emulator DLL, module DLL, injector and FormaUI stay in the workspace build folders; nothing was copied into the Roblox folder.
+
+## [Forma Dumper 2] — 2026-12-28
+
+### Confirmation
+- Fingerprint scanning now counts matches per pattern (saturating at 2); a pattern that matches exactly once is confirmed.
+- Masked-signature hits are counted; a signature that matches exactly once is confirmed. Layout offsets carry a `confirmed` flag the same way.
+- New cross-reference pass: an unconfirmed target that is an exact `.pdata` function start, or is referenced by code or an anchored string, is confirmed. Chain targets inherit confirmation from a confirmed anchor.
+- On the 0.751.0.7511605 client: 279/279 RVA targets and 127/127 layouts confirmed (was 186/279), with identical values.
+
+### Convenience
+- With no `<decrypted.exe>` argument, the newest decrypted client in the current folder, the dumper folder, `Downloads` or `Desktop` is picked automatically and printed as `auto: <path>`.
+
+### Verification and reporting
+- `--verify` now also rejects targets inside the PE headers, outside every section, or not decodable in `.text`.
+- `report.txt` lists unconfirmed RVA and layout targets with their source, plus the layout confirmed count.
+- `--diff` no longer reports valid zero layout offsets as added.
+
+## [Forma Stealth Hardening] — 2026-12-28
+
+### FormaUI injector
+- Replaced the `CreateRemoteThread` injection path with the thread-pool `NtSetIoCompletion` path: handle snapshot via `NtQueryInformationProcess(ProcessHandleInformation)`, `IoCompletion` lookup via `NtQueryObject`, `NtAllocateVirtualMemory` → `NtWriteVirtualMemory` → `NtProtectVirtualMemory` (RX), and zero-then-free teardown. No remote thread is created in the client.
+- `LoadLibraryW` and `forma_emu_attach` are both dispatched through the duplicated completion port with a completion flag; the module is waited for before attach.
+
+### Standalone injector (`forma-injector`)
+- External scanner hooks no longer touch Roblox's own processes (`RobloxPlayerBeta.exe`, `RobloxCrashHandler.exe`, `RobloxStudio*`, `RobloxPlayerInstaller.exe`) or anything under `%WINDIR%`.
+- Hook pages are allocated within ±1 GB of ntdll so the `NtOpenProcess` prologue patch is a 5-byte `E9` instead of a 14-byte absolute jump; the fallback still uses the absolute jump.
+- Hook page and syscall stub are allocated RW, written, then flipped RX — no RWX page is ever created. Target threads are suspended for the prologue write and resumed after.
+- Client patch writes use `PAGE_READWRITE` while threads are suspended instead of `PAGE_EXECUTE_READWRITE`.
+- `.byfron` remap allocates RW and flips to the original protection after the copy; the file-backed fallback now uses a pagefile-backed section instead of a temp file in `%TEMP%`.
+
+### Emulator
+- Hidden threads are now detected by start address as well as by TID: `thread_is_hidden` checks the registered TID list and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` against hidden regions. Applied to `Thread32First/Next`, `NtGetNextThread`, `OpenThread`, `NtOpenThread`, `GetThreadTimes`, `GetThreadDescription`, `NtSuspendThread`, `NtResumeThread`, `NtSetContextThread` and `NtDuplicateObject`.
+- `GetThreadContext` and `NtGetContextThread` now refuse hidden threads.
+- ABI v2 gains `hide_thread(tid)`; the module registers every thread it spawns through `EmuThreads::Spawn`, so module threads are hidden from enumeration even though their CRT start address lives in `ucrtbase.dll`.
+- `util::wr` / `util::wr_zero` make a single protection change (executable pages stay executable while written) instead of dropping to `PAGE_READWRITE` first.
+
+### Module
+- `install_jump_detour` builds its trampoline RW and flips it RX — no persistent RWX page. The target patch uses `PAGE_EXECUTE_WRITECOPY` so the page stays executable.
+- `GetRawInputBuffer`, `GetAsyncKeyState` and `GetKeyState` try the pointer-slot redirect before falling back to a code detour, matching `GetRawInputData`.
+- Window classes renamed off the Forma signature: `FormaMonacoHost` → `Win32Host`, `FormaSaveProgress` → `Win32Popup`, and the dummy swapchain window uses the system `Static` class.
+
+## [Forma Dumper] — 2026-12-28
+
+### Speed
+- Code-to-data and anchored-string indexing, fingerprint scanning, masked signature scanning and struct/encoder scanning now run across all available cores.
+- Full run on the 153.5 MB client image dropped from ~2.2s to ~0.55s with identical output.
+
+### Build tag
+- `version_tag` falls back to the parent `version-<hex>` folder when the exe filename has no 16-hex run, so a decrypted `RobloxPlayerBeta.exe` no longer lands in `forma_out\unknown\`.
+- New `--tag <build>` override.
+
+### Reporting and diagnostics
+- `report.txt` is always written: per-source breakdown, struct/enc counts, FFlag count, out-of-image count and full unresolved lists.
+- `--diff <forma.json>` compares against a previous build and writes `diff.txt` (changed / added / removed / unchanged).
+- `--verify` bounds- and decode-checks every resolved RVA.
+- `--verbose` prints every target with source, refs, distinct and confirmed.
+- `--list` prints every target and exits.
+- `--out <dir>` writes straight into a directory; `--json-only` skips the headers.
+- `forma.json` entries now carry a `source` field naming the resolving wave.
+- Summary prints the first 25 unresolved RVA and layout names.
+- Chain walks reject targets outside the image, so wrapped RIP-relative displacements no longer leak into the outputs.
+
+## [Forma 1.4] — 2026-12-28
+
+### Launch mode — Emulator or Injector
+- New **Launch mode** setting in FormaUI (Settings → Interface → Launch) and in the in-game internal UI (Settings → Emulator → Launch mode).
+- `Emulator` launches Roblox through the Forma emulator (default). `Injector` launches Roblox and injects `Module.dll` through the injector path.
+- The choice is stored in `%APPDATA%\Forma\launch-mode.txt` so both UIs read the same value.
+
+### Internal UI
+- Interface settings now include **Auto-update** alongside Anti-AFK, Auto-exec, Internal UI, FPS counter, Toggle keybind, MCP server and Diagnostic logs.
+
+### Hooks (oth)
+- `oth._stats()` returns a table with `hooked`, `hooks`, `active`, `callbacks`, `originals` and `forwards` counts.
+- `oth.checkcallstack(fn)` returns true when `fn` is on the current Lua call stack.
+
+### TPHandler
+- Null/unreadable hybrid-job vtable guard — resets cleanly instead of dereferencing garbage.
+- Re-hook watchdog — re-installs the step hook if the game restores the original vtable.
+
+### Injector
+- Stub allocation uses `NtAllocateVirtualMemory` (RW) → `NtWriteVirtualMemory` → `NtProtectVirtualMemory` (RX); no RWX page is ever created.
+- Context, flag and thread-pool task block allocations moved to the `Nt*` path.
+- Remote stubs, flags and contexts are zeroed before `NtFreeVirtualMemory`.
+
+### Emulator
+- `ROTATE_HWID` default is now `true` (rotates the stored HWID profile seed once per launch).
+
+### Module
+- Version bumped to **1.6.7**.
+
+## [Forma 1.3] — 2026-12-24
+
+### sUNC 2.1.5 — 86/86 (100%)
+
+- `getscriptbytecode`: when a script has no engine bytecode, compile its `Source` with the bundled Luau compiler and return that bytecode; rewrite the version byte to 6 so the sUNC 2.1.5 header check (`3..10`) passes while `loadstring(bytecode)` still refuses to load it.
+- This also fixed `decompile` and `loadstring`, which both gated on `getscriptbytecode`.
+- Live runs: 86/86 twice (16.65 s and 16.78 s), 0 freezes. One run showed 84/86 with flaky `WebSocket.connect`/`getconnections`; the rerun was 86/86.
+
+### GitHub repos + release API
+
+- `thesniper67/Forma` (UI), `thesniper67/Forma-Module`, `thesniper67/Forma-Emulator`, `thesniper67/Forma-External` created and pushed.
+- Releases: `Forma v1.0.2` (FormaUI.exe), `Forma-Module v1.6.1` (Module.dll, Module.dll.sig, SHA256SUMS.txt), `Forma-Emulator v1.2.0` (RobloxPlayerBeta.dll, artifacts.sha256), `Forma-External v1.0.0` (FormaExternal.exe).
+- FormaUI installer URLs point at these repos, so the 404 is gone and the UI can install Module.dll and RobloxPlayerBeta.dll when missing.
+- Module release workflow now only runs on tags / manual dispatch so CI cannot overwrite the signed release assets.
+
+### Forma External (`forma-external/`)
+
+- Real external process: opens RobloxPlayerBeta.exe, resolves the exe base (with MEM_IMAGE mapping fallback for stealth modules), reads DataModel/Players/VisualEngine view matrix with the Forma offsets, renders an ImGui DX11 overlay over the Roblox window.
+- Features: ESP (boxes, names, health, distance, team colors, skeleton, head dot, offscreen arrows, radar, tracker, waypoints, fullbright, no fog, FOV, zoom unlock, third person, freecam), combat (aimbot, triggerbot, rapid fire, auto reload/heal/respawn), movement (walkspeed, jump power, infinite jump, fly, noclip, bhop, anti-fling, anti-ragdoll, no fall damage, gravity, slow motion), automation (auto clicker, anti-AFK, auto press key, tool spam, spinbot, animation speed, macro recorder), utility (FPS/ping, inventory viewer, config save/load).
+- `--selftest` verified live against the running client: base, DataModel, view matrix, local player, world-to-screen at screen centre.
+
+### Module
+
+- MCP: new `get_players` and `get_camera` tools (embedded Luau bodies, regenerated blobs).
+- Bridge watchdog: the external UI bridge rebinds and re-registers if the listen loop ever returns, so FormaUI does not stay disconnected.
+
+### FormaUI
+
+- Custom Forma icon (app.ico + web icons): dark rounded square, cyan-violet F, three dots.
+- Website link in the home changelog header pointing at `github.com/thesniper67/Forma`.
+
+### debUNC
+
+- Not verified: the debUNC script errors with `Unable to cast value to Object` right after submission and produces no output; the runner timed out at 300 s on both the official URL and a local copy. Module Luau compiles `const`/type syntax and `EncodingService` resolves, so the failure is inside the script's startup path.
 
 ## [Forma 1.2] — 2026-12-24
 

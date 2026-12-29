@@ -100,6 +100,12 @@ int api_console_action(int action) {
     return detlog::console_request(action);
 }
 
+int api_hide_thread(uint32_t tid) {
+    if (!tid || !config::stealth()) return 0;
+    state::add_hidden_tid(tid);
+    return state::is_hidden_tid(tid) ? 1 : 0;
+}
+
 forma::forma_api::ApiV2 build_api_v2() {
     forma::forma_api::ApiV2 table{};
     table.base = build_api();
@@ -107,6 +113,7 @@ forma::forma_api::ApiV2 build_api_v2() {
     table.module_trust_state = api_module_trust_state;
     table.selftest = api_selftest;
     table.console_action = api_console_action;
+    table.hide_thread = api_hide_thread;
     return table;
 }
 

@@ -8,4 +8,16 @@ logs/
 *.exp
 *.lib
 .vs/
+dump_out/
+tools/rblx_dumper/out/
+tools/rblx_dumper/driver/wdk/
 __pycache__/
+*.pyc
+
+# Separate repositories checked out beside the emulator
+forma-module/
+forma-ui/
+forma-external/
+
+# Agent workspace guide
+AGENTS.md

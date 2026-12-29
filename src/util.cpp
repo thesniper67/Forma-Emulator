@@ -34,14 +34,22 @@ bool wr(uint8_t* dst, const uint8_t* src, size_t len, DWORD prot) {
         uint8_t* at = dst + done;
         size_t part = bounded(at, len - done);
         DWORD old = 0;
-        if (!VirtualProtect(at, part, PAGE_READWRITE, &old)) {
-            return false;
+        // One protection change: executable pages stay executable while they
+        // are written, so no thread can fault on a non-executable window.
+        DWORD write_prot = PAGE_READWRITE;
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(at, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                // Hidden regions read back as MEM_FREE through the wrapper; they
+                // are our own code and trampolines, so keep them executable.
+                if (mbi.State == MEM_FREE ||
+                    (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+                    write_prot = PAGE_EXECUTE_READWRITE;
+                }
+            }
         }
-        // Keep executable pages executable while patching: other threads and
-        // our own follow-up calls may run code sharing the page.
-        if ((old & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
-            DWORD tmp = 0;
-            if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &tmp)) return false;
+        if (!VirtualProtect(at, part, write_prot, &old)) {
+            return false;
         }
         std::memcpy(at, src + done, part);
         if (!FlushInstructionCache(GetCurrentProcess(), at, part)) {
@@ -68,12 +76,18 @@ bool wr_zero(uint8_t* dst, size_t len, DWORD prot) {
         uint8_t* at = dst + done;
         size_t part = bounded(at, len - done);
         DWORD old = 0;
-        if (!VirtualProtect(at, part, PAGE_READWRITE, &old)) {
-            return false;
+        DWORD write_prot = PAGE_READWRITE;
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(at, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                if (mbi.State == MEM_FREE ||
+                    (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
+                    write_prot = PAGE_EXECUTE_READWRITE;
+                }
+            }
         }
-        if ((old & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
-            DWORD tmp = 0;
-            if (!VirtualProtect(at, part, PAGE_EXECUTE_READWRITE, &tmp)) return false;
+        if (!VirtualProtect(at, part, write_prot, &old)) {
+            return false;
         }
         std::memset(at, 0, part);
         if (!FlushInstructionCache(GetCurrentProcess(), at, part)) {

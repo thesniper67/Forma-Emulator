@@ -17,7 +17,7 @@ inline constexpr uint32_t SSL_WRITE_EX = 0;
 
 inline constexpr bool DEBUG_LOG = false;
 inline constexpr bool DEBUG_CONSOLE = false;
-inline constexpr bool ROTATE_HWID = false;
+inline constexpr bool ROTATE_HWID = true;
 inline constexpr bool TLS_ENABLE = true;
 inline constexpr bool VIOLATION_ENABLE = true;
 inline constexpr bool STATUS_FILE = false;

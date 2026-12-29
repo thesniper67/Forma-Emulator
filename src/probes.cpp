@@ -148,6 +148,9 @@ struct IoStatusBlock {
     ULONG_PTR Information;
 };
 using NtOpenThreadFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
+using NtCreateFileFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PVOID, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG,
+                                        PVOID, ULONG);
+using NtOpenFileFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PVOID, ULONG, ULONG);
 using NtOpenProcessFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, ClientId*);
 using NtThreadOpFn = NTSTATUS(NTAPI*)(HANDLE, PULONG);
 using NtSetCtxThreadFn = NTSTATUS(NTAPI*)(HANDLE, PCONTEXT);
@@ -344,6 +347,11 @@ std::atomic<void*> g_final_path_w{nullptr};
 std::atomic<void*> g_final_path_a{nullptr};
 std::atomic<void*> g_file_info_handle{nullptr};
 std::atomic<void*> g_nt_qif{nullptr};
+std::atomic<void*> g_nt_createfile{nullptr};
+std::atomic<void*> g_nt_openfile{nullptr};
+std::atomic<void*> g_nt_sip{nullptr};
+std::atomic<void*> g_nt_queryattr{nullptr};
+std::atomic<void*> g_nt_queryfullattr{nullptr};
 
 uint64_t dr_watch_target();
 
@@ -695,6 +703,115 @@ bool match_base_aw(const char* query, size_t qlen, const wchar_t* target, size_t
     return true;
 }
 
+bool hidden_sidecar_w(const wchar_t* base, size_t len) {
+    if (!base || len == 0) return false;
+    if (match_base_w(base, len, L"forma.ini", 9)) return true;
+    if (match_base_w(base, len, L"forma_status.txt", 16)) return true;
+    if (match_base_w(base, len, L"boot.log", 8)) return true;
+    if (match_base_w(base, len, L"detlog.jsonl", 12)) return true;
+    // Backups of the emulator or module DLL sitting next to the client.
+    if (len > 4) {
+        const wchar_t* tail = base + len - 4;
+        if (tail[0] == L'.' && (tail[1] == L'b' || tail[1] == L'B') && (tail[2] == L'a' || tail[2] == L'A') &&
+            (tail[3] == L'k' || tail[3] == L'K')) {
+            const size_t stem = len - 4;
+            size_t slen = 0;
+            const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);
+            if (match_base_w(base, stem, self_base, slen)) return true;
+            for (const auto& item : config::parse_module_list(config::module_dll())) {
+                size_t mlen = 0;
+                const wchar_t* mod_base = base_name_w(item.c_str(), mlen);
+                if (match_base_w(base, stem, mod_base, mlen)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hidden_sidecar_a(const char* base, size_t len) {
+    if (!base || len == 0) return false;
+    if (match_base_aw(base, len, L"forma.ini", 9)) return true;
+    if (match_base_aw(base, len, L"forma_status.txt", 16)) return true;
+    if (match_base_aw(base, len, L"boot.log", 8)) return true;
+    if (match_base_aw(base, len, L"detlog.jsonl", 12)) return true;
+    if (len > 4) {
+        const char* tail = base + len - 4;
+        if (tail[0] == '.' && (tail[1] == 'b' || tail[1] == 'B') && (tail[2] == 'a' || tail[2] == 'A') &&
+            (tail[3] == 'k' || tail[3] == 'K')) {
+            const size_t stem = len - 4;
+            size_t slen = 0;
+            const wchar_t* self_base = base_name_w(config::self_dll_name(), slen);
+            if (match_base_aw(base, stem, self_base, slen)) return true;
+            for (const auto& item : config::parse_module_list(config::module_dll())) {
+                size_t mlen = 0;
+                const wchar_t* mod_base = base_name_w(item.c_str(), mlen);
+                if (match_base_aw(base, stem, mod_base, mlen)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool contains_ci_w(const wchar_t* hay, size_t hlen, const wchar_t* needle) {
+    const size_t nlen = wcslen(needle);
+    if (!hay || hlen < nlen || nlen == 0) return false;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            wchar_t a = hay[i + j];
+            wchar_t b = needle[j];
+            if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a + 32);
+            if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b + 32);
+            if (a != b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+// Hyperion compares ntdll/kernel32 against their on-disk copies to spot the
+// inline hooks. Refuse the system copies (System32, SysWOW64, KnownDlls or a
+// bare name that resolves there) while stealth is on.
+bool blocked_system_file_w(const wchar_t* path) {
+    if (!config::stealth() || !path) return false;
+    size_t qlen = 0;
+    const wchar_t* q = base_name_w(path, qlen);
+    if (!q || qlen == 0) return false;
+    if (!match_base_w(q, qlen, L"ntdll.dll", 9) && !match_base_w(q, qlen, L"kernel32.dll", 12)) return false;
+    size_t plen = 0;
+    while (path[plen] != L'\0' && plen < 520) ++plen;
+    if (contains_ci_w(path, plen, L"\\system32\\") || contains_ci_w(path, plen, L"\\syswow64\\") ||
+        contains_ci_w(path, plen, L"\\knowndlls\\")) {
+        return true;
+    }
+    return q == path;
+}
+
+bool blocked_system_file_a(const char* path) {
+    if (!config::stealth() || !path) return false;
+    size_t n = 0;
+    size_t start = 0;
+    while (path[n] != '\0') {
+        if (path[n] == '\\' || path[n] == '/') start = n + 1;
+        if (++n > 520) return false;
+    }
+    const char* q = path + start;
+    const size_t qlen = n - start;
+    if (!match_base_aw(q, qlen, L"ntdll.dll", 9) && !match_base_aw(q, qlen, L"kernel32.dll", 12)) return false;
+    wchar_t wide[520]{};
+    size_t w = 0;
+    for (size_t i = 0; i < n && w < 519; ++i) wide[w++] = static_cast<unsigned char>(path[i]);
+    wide[w] = L'\0';
+    if (contains_ci_w(wide, w, L"\\system32\\") || contains_ci_w(wide, w, L"\\syswow64\\") ||
+        contains_ci_w(wide, w, L"\\knowndlls\\")) {
+        return true;
+    }
+    return start == 0;
+}
+
 bool self_name_a(const char* name) {
     if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
     if (state::is_hidden_name_a(name)) return true;
@@ -707,6 +824,7 @@ bool self_name_a(const char* name) {
     }
     const char* q = name + start;
     size_t qlen = n - start;
+    if (hidden_sidecar_a(q, qlen)) return true;
 
     for (const auto& item : config::parse_module_list(config::module_dll())) {
         size_t mlen = 0;
@@ -727,6 +845,7 @@ bool self_name_w(const wchar_t* name) {
     size_t qlen = 0;
     const wchar_t* q = base_name_w(name, qlen);
     if (!q || qlen == 0) return false;
+    if (hidden_sidecar_w(q, qlen)) return true;
 
     for (const auto& item : config::parse_module_list(config::module_dll())) {
         size_t mlen = 0;
@@ -742,6 +861,37 @@ bool self_name_w(const wchar_t* name) {
 
 bool is_hidden_addr(uintptr_t addr) {
     return state::is_hidden_addr(addr);
+}
+
+// A thread started inside a hidden image (the module or any helper loaded
+// beside it) is ours even when its TID was never registered. Query the start
+// address through the untouched originals so this never recurses into the
+// OpenThread / NtQueryInformationThread wrappers.
+bool thread_start_hidden(DWORD tid) {
+    if (!config::stealth() || !tid) return false;
+    // Open through the NtOpenThread trampoline, never kernel32!OpenThread:
+    // OpenThread calls the patched ntdll!NtOpenThread, which re-enters
+    // nt_open_thread -> thread_is_hidden and overflows the stack.
+    auto nt_open = reinterpret_cast<NtOpenThreadFn>(g_nt_openthread.load(std::memory_order_acquire));
+    auto qit = reinterpret_cast<NtQitFn>(g_ntqit.load(std::memory_order_acquire));
+    if (!nt_open || !qit) return false;
+    ClientId cid{};
+    cid.UniqueProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentProcessId()));
+    cid.UniqueThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(tid));
+    HANDLE h = nullptr;
+    if (nt_open(&h, THREAD_QUERY_INFORMATION, nullptr, &cid) < 0 || !h) return false;
+    uintptr_t start = 0;
+    ULONG ret = 0;
+    bool hidden = false;
+    if (qit(h, THREAD_QUERY_SET_WIN32_START_ADDR, &start, sizeof(start), &ret) >= 0) {
+        hidden = is_hidden_addr(start);
+    }
+    CloseHandle(h);
+    return hidden;
+}
+
+bool thread_is_hidden(DWORD tid) {
+    return state::is_hidden_tid(tid) || thread_start_hidden(tid);
 }
 
 SIZE_T WINAPI vq(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len) {
@@ -1621,7 +1771,7 @@ void WINAPI local_time(LPSYSTEMTIME out) {
 
 BOOL WINAPI get_thread_times(HANDLE thread, LPFILETIME creation, LPFILETIME exit_time, LPFILETIME kernel,
                              LPFILETIME user) {
-    if (config::stealth() && thread && state::is_hidden_tid(GetThreadId(thread))) {
+    if (config::stealth() && thread && thread_is_hidden(GetThreadId(thread))) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -1782,6 +1932,10 @@ void scrub_debug_context(PCONTEXT ctx) {
 }
 
 BOOL WINAPI get_thread_ctx(HANDLE thread, LPCONTEXT ctx) {
+    if (config::stealth() && thread && thread_is_hidden(GetThreadId(thread))) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     auto fn = reinterpret_cast<GetThreadCtxFn>(g_get_tctx.load(std::memory_order_acquire));
     BOOL r = fn ? fn(thread, ctx) : FALSE;
     if (config::stealth() && r && ctx) {
@@ -1793,6 +1947,9 @@ BOOL WINAPI get_thread_ctx(HANDLE thread, LPCONTEXT ctx) {
 }
 
 NTSTATUS WINAPI nt_gct(HANDLE thread, PVOID context) {
+    if (config::stealth() && thread && thread_is_hidden(GetThreadId(thread))) {
+        return static_cast<NTSTATUS>(0xC0000022L);
+    }
     auto fn = reinterpret_cast<NtGctFn>(g_ntgct.load(std::memory_order_acquire));
     NTSTATUS r = fn ? fn(thread, context) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
     if (config::stealth() && r >= 0 && context) {
@@ -1860,9 +2017,79 @@ NTSTATUS WINAPI nt_open_sec(PHANDLE section_handle, ACCESS_MASK access, PVOID ob
     return fn ? fn(section_handle, access, obj_attr_raw) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
 }
 
+bool oa_blocked_system_file(PVOID oa_raw) {
+    if (!config::stealth() || !oa_raw) return false;
+    const auto* oa = static_cast<const NtObjectAttributes*>(oa_raw);
+    if (!oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length < 2) return false;
+    size_t wlen = oa->ObjectName->Length / sizeof(wchar_t);
+    wchar_t buf[260]{};
+    size_t n = std::min<size_t>(wlen, 259);
+    std::memcpy(buf, oa->ObjectName->Buffer, n * sizeof(wchar_t));
+    buf[n] = L'\0';
+    return blocked_system_file_w(buf);
+}
+
+NTSTATUS WINAPI nt_create_file(PHANDLE out, ACCESS_MASK access, PVOID oa, PVOID iosb, PLARGE_INTEGER alloc, ULONG attrs,
+                               ULONG share, ULONG disp, ULONG opts, PVOID ea, ULONG ealen) {
+    if (oa_blocked_system_file(oa)) {
+        if (out) *out = nullptr;
+        return win::STATUS_OBJECT_NAME_NOT_FOUND_VAL;
+    }
+    auto fn = reinterpret_cast<NtCreateFileFn>(g_nt_createfile.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, iosb, alloc, attrs, share, disp, opts, ea, ealen)
+              : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_open_file(PHANDLE out, ACCESS_MASK access, PVOID oa, PVOID iosb, ULONG share, ULONG opts) {
+    if (oa_blocked_system_file(oa)) {
+        if (out) *out = nullptr;
+        return win::STATUS_OBJECT_NAME_NOT_FOUND_VAL;
+    }
+    auto fn = reinterpret_cast<NtOpenFileFn>(g_nt_openfile.load(std::memory_order_acquire));
+    return fn ? fn(out, access, oa, iosb, share, opts) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
 bool is_self_proc(HANDLE process) {
     if (process == GetCurrentProcess() || reinterpret_cast<intptr_t>(process) == -1) return true;
     return process && GetProcessId(process) == GetCurrentProcessId();
+}
+
+using NtSipFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using NtQueryAttrFn = NTSTATUS(NTAPI*)(PVOID, PVOID);
+
+NTSTATUS WINAPI nt_sip(HANDLE process, ULONG cls, PVOID info, ULONG len) {
+    // ProcessHandleTracing (32) and ProcessInstrumentationCallback (40) let a
+    // watcher observe every syscall and handle operation. Report success
+    // without installing either while stealth is on.
+    if (config::stealth() && is_self_proc(process) && (cls == 32 || cls == 40)) {
+        return static_cast<NTSTATUS>(0);
+    }
+    auto fn = reinterpret_cast<NtSipFn>(g_nt_sip.load(std::memory_order_acquire));
+    return fn ? fn(process, cls, info, len) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+bool oa_hidden_path(PVOID oa_raw) {
+    if (!config::stealth() || !oa_raw) return false;
+    const auto* oa = static_cast<const NtObjectAttributes*>(oa_raw);
+    if (!oa->ObjectName || !oa->ObjectName->Buffer || oa->ObjectName->Length < 2) return false;
+    size_t wlen = oa->ObjectName->Length / sizeof(wchar_t);
+    wchar_t buf[260]{};
+    size_t n = std::min<size_t>(wlen, 259);
+    std::memcpy(buf, oa->ObjectName->Buffer, n * sizeof(wchar_t));
+    buf[n] = L'\0';
+    return self_name_w(buf) || blocked_system_file_w(buf);
+}
+
+NTSTATUS WINAPI nt_query_attrs(PVOID oa, PVOID info) {
+    if (oa_hidden_path(oa)) return win::STATUS_OBJECT_NAME_NOT_FOUND_VAL;
+    auto fn = reinterpret_cast<NtQueryAttrFn>(g_nt_queryattr.load(std::memory_order_acquire));
+    return fn ? fn(oa, info) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
+}
+
+NTSTATUS WINAPI nt_query_full_attrs(PVOID oa, PVOID info) {
+    if (oa_hidden_path(oa)) return win::STATUS_OBJECT_NAME_NOT_FOUND_VAL;
+    auto fn = reinterpret_cast<NtQueryAttrFn>(g_nt_queryfullattr.load(std::memory_order_acquire));
+    return fn ? fn(oa, info) : win::STATUS_PROCEDURE_NOT_FOUND_VAL;
 }
 
 SIZE_T WINAPI vq_ex(HANDLE process, LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len) {
@@ -2017,7 +2244,7 @@ DWORD WINAPI mod_file_ex_a(HANDLE process, HMODULE mod, LPSTR buf, DWORD size) {
 }
 
 HANDLE WINAPI open_thread(DWORD access, BOOL inherit, DWORD tid) {
-    if (config::stealth() && state::is_hidden_tid(tid)) {
+    if (config::stealth() && thread_is_hidden(tid)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -2026,7 +2253,7 @@ HANDLE WINAPI open_thread(DWORD access, BOOL inherit, DWORD tid) {
 }
 
 HRESULT WINAPI get_thread_desc(HANDLE thread, PWSTR* desc) {
-    if (config::stealth() && state::is_hidden_tid(GetThreadId(thread))) {
+    if (config::stealth() && thread && thread_is_hidden(GetThreadId(thread))) {
         if (desc) *desc = nullptr;
         return S_OK;
     }
@@ -2092,7 +2319,7 @@ constexpr NTSTATUS STATUS_ACCESS_DENIED_VAL = static_cast<NTSTATUS>(0xC0000022L)
 constexpr NTSTATUS STATUS_INVALID_PARAMETER_VAL = static_cast<NTSTATUS>(0xC000000DL);
 
 bool hidden_thread_handle(HANDLE thread) {
-    return config::stealth() && thread && state::is_hidden_tid(GetThreadId(thread));
+    return config::stealth() && thread && thread_is_hidden(GetThreadId(thread));
 }
 
 bool range_hits_hidden(const void* base, SIZE_T len) {
@@ -2106,7 +2333,7 @@ bool range_hits_hidden(const void* base, SIZE_T len) {
 
 NTSTATUS WINAPI nt_open_thread(PHANDLE out, ACCESS_MASK access, PVOID oa, ClientId* cid) {
     if (config::stealth() && cid && cid->UniqueThread &&
-        state::is_hidden_tid(static_cast<DWORD>(reinterpret_cast<uintptr_t>(cid->UniqueThread)))) {
+        thread_is_hidden(static_cast<DWORD>(reinterpret_cast<uintptr_t>(cid->UniqueThread)))) {
         if (out) *out = nullptr;
         return STATUS_INVALID_PARAMETER_VAL;
     }
@@ -2391,7 +2618,7 @@ BOOL WINAPI file_attr_ex_a(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID inf
 
 HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
                             DWORD flags, HANDLE tmpl) {
-    if (hidden_file_w(name)) {
+    if (hidden_file_w(name) || blocked_system_file_w(name)) {
         SetLastError(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
@@ -2401,7 +2628,7 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
 
 HANDLE WINAPI create_file_a(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp,
                             DWORD flags, HANDLE tmpl) {
-    if (hidden_file_a(name)) {
+    if (hidden_file_a(name) || blocked_system_file_a(name)) {
         SetLastError(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
@@ -2410,7 +2637,7 @@ HANDLE WINAPI create_file_a(LPCSTR name, DWORD access, DWORD share, LPSECURITY_A
 }
 
 HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD disp, PVOID params) {
-    if (hidden_file_w(name)) {
+    if (hidden_file_w(name) || blocked_system_file_w(name)) {
         SetLastError(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
@@ -2574,7 +2801,7 @@ BOOL WINAPI thr32_first(HANDLE snap_h, LPTHREADENTRY32 te) {
     BOOL r = first_fn ? first_fn(snap_h, te) : FALSE;
     if (config::stealth()) {
         DWORD me = GetCurrentProcessId();
-        while (r && te && te->th32OwnerProcessID == me && state::is_hidden_tid(te->th32ThreadID)) {
+        while (r && te && te->th32OwnerProcessID == me && thread_is_hidden(te->th32ThreadID)) {
             r = next_fn ? next_fn(snap_h, te) : Thread32Next(snap_h, te);
         }
     }
@@ -2586,7 +2813,7 @@ BOOL WINAPI thr32_next(HANDLE snap_h, LPTHREADENTRY32 te) {
     BOOL r = next_fn ? next_fn(snap_h, te) : FALSE;
     if (config::stealth()) {
         DWORD me = GetCurrentProcessId();
-        while (r && te && te->th32OwnerProcessID == me && state::is_hidden_tid(te->th32ThreadID)) {
+        while (r && te && te->th32OwnerProcessID == me && thread_is_hidden(te->th32ThreadID)) {
             r = next_fn(snap_h, te);
         }
     }
@@ -2608,7 +2835,7 @@ NTSTATUS WINAPI nt_gnt(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG 
             else if (nxt) CloseHandle(nxt);
             return st;
         }
-        if (!config::stealth() || !is_self_proc(process) || !state::is_hidden_tid(GetThreadId(nxt))) {
+        if (!config::stealth() || !is_self_proc(process) || !thread_is_hidden(GetThreadId(nxt))) {
             if (out) *out = nxt;
             else CloseHandle(nxt);
             return st;
@@ -2771,6 +2998,11 @@ const NtTarget* nt_targets(size_t& count) {
         {"NtQueryDirectoryFile", &g_nt_querydir, reinterpret_cast<void*>(&nt_query_dir)},
         {"NtQueryDirectoryFileEx", &g_nt_querydir_ex, reinterpret_cast<void*>(&nt_query_dir_ex)},
         {"NtGetNextThread", &g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+        {"NtCreateFile", &g_nt_createfile, reinterpret_cast<void*>(&nt_create_file)},
+        {"NtOpenFile", &g_nt_openfile, reinterpret_cast<void*>(&nt_open_file)},
+        {"NtSetInformationProcess", &g_nt_sip, reinterpret_cast<void*>(&nt_sip)},
+        {"NtQueryAttributesFile", &g_nt_queryattr, reinterpret_cast<void*>(&nt_query_attrs)},
+        {"NtQueryFullAttributesFile", &g_nt_queryfullattr, reinterpret_cast<void*>(&nt_query_full_attrs)},
     };
     count = sizeof(kTargets) / sizeof(kTargets[0]);
     return kTargets;
@@ -3450,6 +3682,16 @@ bool hook(const char* name, void* real, void** out) {
         {"ZwOpenSection", g_ntopensec, reinterpret_cast<void*>(&nt_open_sec)},
         {"NtGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
         {"ZwGetNextThread", g_ntgnt, reinterpret_cast<void*>(&nt_gnt)},
+        {"NtCreateFile", g_nt_createfile, reinterpret_cast<void*>(&nt_create_file)},
+        {"ZwCreateFile", g_nt_createfile, reinterpret_cast<void*>(&nt_create_file)},
+        {"NtOpenFile", g_nt_openfile, reinterpret_cast<void*>(&nt_open_file)},
+        {"ZwOpenFile", g_nt_openfile, reinterpret_cast<void*>(&nt_open_file)},
+        {"NtSetInformationProcess", g_nt_sip, reinterpret_cast<void*>(&nt_sip)},
+        {"ZwSetInformationProcess", g_nt_sip, reinterpret_cast<void*>(&nt_sip)},
+        {"NtQueryAttributesFile", g_nt_queryattr, reinterpret_cast<void*>(&nt_query_attrs)},
+        {"ZwQueryAttributesFile", g_nt_queryattr, reinterpret_cast<void*>(&nt_query_attrs)},
+        {"NtQueryFullAttributesFile", g_nt_queryfullattr, reinterpret_cast<void*>(&nt_query_full_attrs)},
+        {"ZwQueryFullAttributesFile", g_nt_queryfullattr, reinterpret_cast<void*>(&nt_query_full_attrs)},
         {"LdrGetDllHandle", g_ldrgetdll, reinterpret_cast<void*>(&ldr_get_dll)},
         {"LdrGetProcedureAddress", g_ldrgpa, reinterpret_cast<void*>(&ldr_gpa)},
         {"GetModuleFileNameW", g_mfw, reinterpret_cast<void*>(&mod_file_w)},
@@ -3653,6 +3895,16 @@ uintptr_t wrapper_for(const char* symbol) {
         {"ZwOpenSection", reinterpret_cast<void*>(&nt_open_sec)},
         {"NtGetNextThread", reinterpret_cast<void*>(&nt_gnt)},
         {"ZwGetNextThread", reinterpret_cast<void*>(&nt_gnt)},
+        {"NtCreateFile", reinterpret_cast<void*>(&nt_create_file)},
+        {"ZwCreateFile", reinterpret_cast<void*>(&nt_create_file)},
+        {"NtOpenFile", reinterpret_cast<void*>(&nt_open_file)},
+        {"ZwOpenFile", reinterpret_cast<void*>(&nt_open_file)},
+        {"NtSetInformationProcess", reinterpret_cast<void*>(&nt_sip)},
+        {"ZwSetInformationProcess", reinterpret_cast<void*>(&nt_sip)},
+        {"NtQueryAttributesFile", reinterpret_cast<void*>(&nt_query_attrs)},
+        {"ZwQueryAttributesFile", reinterpret_cast<void*>(&nt_query_attrs)},
+        {"NtQueryFullAttributesFile", reinterpret_cast<void*>(&nt_query_full_attrs)},
+        {"ZwQueryFullAttributesFile", reinterpret_cast<void*>(&nt_query_full_attrs)},
         {"LdrGetDllHandle", reinterpret_cast<void*>(&ldr_get_dll)},
         {"LdrGetProcedureAddress", reinterpret_cast<void*>(&ldr_gpa)},
         {"GetModuleFileNameW", reinterpret_cast<void*>(&mod_file_w)},

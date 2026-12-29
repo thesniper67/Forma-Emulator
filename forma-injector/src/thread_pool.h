@@ -1,0 +1,52 @@
+#pragma once
+
+#include <Windows.h>
+#include <winternl.h>
+#include <cstdint>
+
+// The part of the thread pool task block the callback lands in.
+struct tp_task {
+    void* callbacks;
+    uint32_t numa_node;
+    uint8_t ideal_processor;
+    char padding[3];
+    LIST_ENTRY list_entry;
+};
+
+struct tp_direct {
+    tp_task task;
+    uint64_t lock;
+    LIST_ENTRY io_completion_list;
+    void* callback;
+    uint32_t numa_node;
+    uint8_t ideal_processor;
+    char padding[3];
+};
+
+struct handle_table_entry {
+    HANDLE handle;
+    ULONG_PTR handle_count;
+    ULONG_PTR pointer_count;
+    ACCESS_MASK granted_access;
+    ULONG object_type_index;
+    ULONG handle_attributes;
+    ULONG reserved;
+};
+
+struct handle_snapshot {
+    ULONG_PTR count;
+    ULONG_PTR reserved;
+    handle_table_entry entries[1];
+};
+
+struct object_type_info {
+    UNICODE_STRING type_name;
+};
+
+static_assert(sizeof(tp_direct) == 72, "size change check tp_direct");
+static_assert(sizeof(handle_table_entry) == 40, "size change check handle_table_entry");
+
+// Queues `function` through the target's IoCompletion port. On success
+// `out_block` receives the remote task allocation; the caller frees it once
+// the callback has finished running.
+bool run_in_thread_pool(HANDLE process, PVOID function, PVOID* out_block);

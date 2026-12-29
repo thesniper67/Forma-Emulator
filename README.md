@@ -269,6 +269,7 @@ With `stealth = true`, diagnostics stay in memory:
 - Module hiding does not rely on rewriting the loader's module list; loader and query wrappers hide the hidden images and threads.
 - Preserves the stock `DR0`/`DR7` watchpoint and clears only foreign `DR1-DR3` and `DR6`, keeping reported and actual debug-register state coherent.
 - Hides helper threads, stacks and section metadata from introspection. All helper threads (module watcher, LOD loader, service reporter, violation watchdog and console UI) register their TIDs as hidden; hidden region capacity is 32 and hidden TID capacity is 24.
+- Hidden threads are matched by TID or by start address: a thread whose `ThreadQuerySetWin32StartAddress` lands in a hidden region is treated as hidden even when its TID was never registered. The module registers every thread it spawns through the v2 ABI `hide_thread(tid)`, covering CRT threads whose start address lives in `ucrtbase.dll`.
 - Hidden module names cannot be reloaded through `LoadLibrary(Ex)A/W` or `LdrLoadDll`.
 - While stealth is active, the unhandled-exception filter is not registered because its callback would point into the hidden module.
 
@@ -291,6 +292,7 @@ Hidden modules and helper threads are hidden from:
 - `NtGetNextThread`
 - `OpenThread`
 - `GetThreadDescription`
+- `GetThreadContext` / `NtGetContextThread` (refused for hidden threads)
 - `GetModuleFileNameExA/W`
 - `GetModuleBaseNameA/W`
 - `K32GetMappedFileNameW`
@@ -304,6 +306,12 @@ Hidden modules and helper threads are hidden from:
 - `StackWalk64`
 
 Hidden module names are skipped by `FindFirstFile(A/W)`, `FindFirstFileEx(A/W)` and `FindNextFile(A/W)`, hidden from `GetFileAttributes(A/W)` / `GetFileAttributesEx(A/W)`, and refused by `CreateFile(A/W)` / `CreateFile2` with `ERROR_FILE_NOT_FOUND`.
+
+Sidecar files next to the client are hidden the same way: `forma.ini`, `forma_status.txt`, `boot.log`, `detlog.jsonl`, and `.bak` backups of the emulator or module DLL.
+
+The system copies of `ntdll.dll` and `kernel32.dll` (`System32`, `SysWOW64`, `KnownDlls` or a bare name) are refused by `CreateFile(A/W)`, `CreateFile2`, `NtCreateFile` and `NtOpenFile` while stealth is on, so the patched ntdll stubs cannot be compared against the on-disk image. `NtQueryAttributesFile` and `NtQueryFullAttributesFile` refuse the same paths plus the hidden sidecar files and hidden module names.
+
+`NtSetInformationProcess` reports success without installing `ProcessHandleTracing` (class 32) or `ProcessInstrumentationCallback` (class 40) on the current process while stealth is on.
 
 ### Native Directory Query Filtering
 

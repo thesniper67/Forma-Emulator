@@ -126,7 +126,20 @@ def parse_hyperion_hpp(
     if exe_path and exe_path.is_file():
         pe = parse_pe(exe_path)
         t_va, t_vsize, t_raw, t_raw_sz = pe["sections"][".text"]
-        p_va, p_vsize, p_raw, _ = pe["sections"][".pdata"]
+        pdata = pe["sections"].get(".pdata")
+        if pdata is None:
+            opt = e + 24
+            magic = struct.unpack_from("<H", b, opt)[0]
+            dd = opt + (112 if magic == 0x20B else 96)
+            exc_rva, exc_size = struct.unpack_from("<II", b, dd + 3 * 8)
+            pdata = None
+            for _, (va, vs, raw, rs) in pe["sections"].items():
+                if va <= exc_rva < va + max(vs, rs):
+                    pdata = (exc_rva, exc_size, raw + (exc_rva - va), exc_size)
+                    break
+            if pdata is None:
+                raise SystemExit("no .pdata / exception directory found in " + str(exe_path))
+        p_va, p_vsize, p_raw, _ = pdata
         text_vsize = t_vsize
         text_map = t_raw_sz
         unwind_count = p_vsize // 12
@@ -473,7 +486,20 @@ def parse_decrypted_exe(exe_path: Path, live_path: Path | None) -> dict:
     b = pe["bytes"]
     e = struct.unpack_from("<I", b, 0x3C)[0]
     t_va, t_vsize, t_raw, t_raw_sz = pe["sections"][".text"]
-    p_va, p_vsize, p_raw, _ = pe["sections"][".pdata"]
+    pdata = pe["sections"].get(".pdata")
+    if pdata is None:
+        opt = e + 24
+        magic = struct.unpack_from("<H", b, opt)[0]
+        dd = opt + (112 if magic == 0x20B else 96)
+        exc_rva, exc_size = struct.unpack_from("<II", b, dd + 3 * 8)
+        pdata = None
+        for _, (va, vs, raw, rs) in pe["sections"].items():
+            if va <= exc_rva < va + max(vs, rs):
+                pdata = (exc_rva, exc_size, raw + (exc_rva - va), exc_size)
+                break
+        if pdata is None:
+            raise SystemExit("no .pdata / exception directory found in " + str(exe_path))
+    p_va, p_vsize, p_raw, _ = pdata
     text = b[t_raw:t_raw + t_raw_sz]
 
     def rva_off(rva: int) -> int | None:
