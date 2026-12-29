@@ -57,27 +57,36 @@ def parse_pe(path: Path) -> dict:
     }
 
 
+def _watermark_target(blob: bytes, off: int, base_rva: int) -> int | None:
+    if off < 0 or off + 19 > len(blob):
+        return None
+    # Old thunk: lea rax,[...]; lea rax,[...]; jmp rel32 (E9 at +14, 19 bytes)
+    if blob[off:off + 3] == b"\x48\x8d\x05" and blob[off + 14] == 0xE9:
+        disp = struct.unpack_from("<i", blob, off + 15)[0]
+        return base_rva + 19 + disp
+    # New thunk: sub rsp,0x28; call rel32; add rsp,0x28; jmp rel32 (E9 at +13, 18 bytes)
+    if (
+        blob[off:off + 4] == b"\x48\x83\xec\x28"
+        and blob[off + 4] == 0xE8
+        and blob[off + 9:off + 13] == b"\x48\x83\xc4\x28"
+        and blob[off + 13] == 0xE9
+    ):
+        disp = struct.unpack_from("<i", blob, off + 14)[0]
+        return base_rva + 18 + disp
+    return None
+
+
 def resolve_watermark_entry(b: bytes, text_va: int, text_raw: int, ep: int) -> int:
     off = text_raw + (ep - text_va)
-    # Dumper watermark thunk: lea rax,[...]; lea rax,[...]; jmp rel32 (E9)
-    if off >= 0 and off + 19 <= len(b) and b[off:off + 3] == b"\x48\x8d\x05" and b[off + 14] == 0xE9:
-        disp = struct.unpack_from("<i", b, off + 15)[0]
-        return ep + 19 + disp
-    return ep
+    target = _watermark_target(b, off, ep)
+    return target if target is not None else ep
 
 
 def resolve_watermark_payload(payload: bytes, watermark_rva: int, text_rva: int, image_size: int) -> int:
     off = watermark_rva - text_rva
-    if (
-        0 <= off
-        and off + 19 <= len(payload)
-        and payload[off:off + 3] == b"\x48\x8d\x05"
-        and payload[off + 14] == 0xE9
-    ):
-        disp = struct.unpack_from("<i", payload, off + 15)[0]
-        target = watermark_rva + 19 + disp
-        if text_rva <= target < image_size:
-            return target
+    target = _watermark_target(payload, off, watermark_rva)
+    if target is not None and text_rva <= target < image_size:
+        return target
     raise RuntimeError(
         f"payload watermark thunk not found at RVA 0x{watermark_rva:X} (offset 0x{off:X})"
     )
