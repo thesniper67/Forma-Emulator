@@ -11,6 +11,13 @@ struct Patch {
 
 // All credits for the patches is from leaf
 
+// Patch RVAs below were resolved against RobloxPlayerBeta.dll 0.751.0.7511605
+// (TimeDateStamp 0x38827DF8, SizeOfImage 0x1170000). Hyperion mutates .byfron
+// between builds, so the injector only applies the set when the target module
+// matches this exact build.
+inline constexpr uint32_t TARGET_TIMESTAMP = 0x38827DF8;
+inline constexpr uint32_t TARGET_SIZE_OF_IMAGE = 0x01170000;
+
 namespace Update {
     // Control Flow Guard
     inline const std::vector<uintptr_t> cfg = {

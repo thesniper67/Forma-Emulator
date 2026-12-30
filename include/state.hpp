@@ -38,6 +38,11 @@ size_t hidden_region_count();
 void set_id_tramp(uintptr_t base, size_t size);
 void id_tramp(uintptr_t& base, size_t& size);
 
+// Set while the emulator itself is loading the module, so the self-name file
+// and loader filters do not refuse the emulator's own LoadLibrary call.
+void set_self_load(bool on);
+bool self_load();
+
 void set_firmware(void* func);
 void* firmware();
 

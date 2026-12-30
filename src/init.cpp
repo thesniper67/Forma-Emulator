@@ -204,11 +204,13 @@ DWORD WINAPI lod(LPVOID) {
     size_t loaded_cnt = 0;
     for (const auto& p : existing) {
         HMODULE mod = nullptr;
+        state::set_self_load(true);
         for (int attempt = 0; attempt < 3 && !mod; ++attempt) {
             if (attempt) Sleep(400);
             mod = LoadLibraryW(p.c_str());
             if (!mod) last_err = GetLastError();
         }
+        state::set_self_load(false);
         if (!mod) {
             detlog::fatal_fmt("LODR FAIL LoadLibraryW err=%lu", last_err);
             continue;

@@ -739,8 +739,18 @@ bool resolve_payload(const uint8_t* payload_data, size_t payload_len) {
                     text_rva = profile::TEXT_RVA;
                     text_vsize = profile::TEXT_VSIZE;
                     image_size = profile::IMAGE_SIZE;
-                    L.unwind_rva = profile::UNWIND_RVA;
                 }
+                // The unwind blob belongs to the decrypted image layout, which
+                // can sit past the packed image's SizeOfImage. When it lands in
+                // the unaligned gap right after the image the tail allocation
+                // cannot cover, the table moves to the first mapped tail RVA.
+                uint32_t unwind_rva = profile::UNWIND_RVA;
+                const uint32_t mapped = image_size ? image_size : profile::IMAGE_SIZE;
+                const uint32_t aligned = (mapped + 0xFFFFu) & ~0xFFFFu;
+                if (profile::DECRYPTED_IMAGE_SIZE > mapped && unwind_rva < aligned) {
+                    unwind_rva = aligned;
+                }
+                L.unwind_rva = unwind_rva;
             }
         }
     }

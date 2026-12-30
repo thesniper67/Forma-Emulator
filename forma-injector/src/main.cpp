@@ -262,6 +262,26 @@ std::string ResolveModulePath(const std::string& name)
     return path.string();
 }
 
+bool read_remote(HANDLE process, uintptr_t address, void* out, size_t size)
+{
+    SIZE_T got = 0;
+    return ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), out, size, &got) && got == size;
+}
+
+bool patch_build_matches(HANDLE process, uintptr_t module)
+{
+    uint32_t lfanew = 0;
+    if (!read_remote(process, module + 0x3C, &lfanew, sizeof(lfanew)) || lfanew == 0 || lfanew >= 0x1000)
+        return false;
+    uint32_t timestamp = 0;
+    uint32_t size_of_image = 0;
+    if (!read_remote(process, module + lfanew + 8, &timestamp, sizeof(timestamp)))
+        return false;
+    if (!read_remote(process, module + lfanew + 24 + 56, &size_of_image, sizeof(size_of_image)))
+        return false;
+    return timestamp == TARGET_TIMESTAMP && size_of_image == TARGET_SIZE_OF_IMAGE;
+}
+
 struct ThreadSuspender
 {
     std::vector<DWORD> threads;
@@ -352,6 +372,14 @@ int main(int argc, char** argv)
 
     if (options.patches)
     {
+        const bool build_matches = patch_build_matches(process, module);
+        if (!build_matches)
+        {
+            if (!options.quiet)
+                Row("!", P.yellow, "Patches", "skipped (patch set is for 0.751.0.7511605)");
+        }
+        else
+        {
         ThreadSuspender suspender;
         suspender.suspend(pid);
 
@@ -391,6 +419,7 @@ int main(int argc, char** argv)
         const bool all_patched = applied == count;
         if (!options.quiet)
             Row(all_patched ? "✓" : "!", all_patched ? P.green : P.yellow, "Patches", patch_text);
+        }
     }
 
     const std::string module_path = ResolveModulePath(options.module);

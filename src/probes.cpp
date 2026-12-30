@@ -814,6 +814,7 @@ bool blocked_system_file_a(const char* path) {
 
 bool self_name_a(const char* name) {
     if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    if (state::self_load()) return false;
     if (state::is_hidden_name_a(name)) return true;
 
     size_t n = 0;
@@ -840,6 +841,7 @@ bool self_name_a(const char* name) {
 
 bool self_name_w(const wchar_t* name) {
     if (reinterpret_cast<uintptr_t>(name) <= 0xFFFF) return false;
+    if (state::self_load()) return false;
     if (state::is_hidden_name_w(name)) return true;
 
     size_t qlen = 0;

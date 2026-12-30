@@ -138,6 +138,30 @@ bool payload(std::vector<uint8_t>& out) {
     return decode(static_cast<const uint8_t*>(raw), size, out);
 }
 
+// The decrypted client image can be larger than the packed image mapped by the
+// loader: unwind tables and the CRT import table live past SizeOfImage. Commit
+// that tail at its exact RVA so restored code and the import poke reach it.
+bool commit_tail(uint8_t* base, uint32_t from, uint32_t to) {
+    if (!base || to <= from) return true;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base) + from;
+    const size_t size = static_cast<size_t>(to - from);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(start), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        mbi.State == MEM_COMMIT && mbi.RegionSize >= size) {
+        return true;
+    }
+    void* mem = VirtualAlloc(reinterpret_cast<void*>(start), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) mem = VirtualAlloc(reinterpret_cast<void*>(start), size, MEM_COMMIT, PAGE_READWRITE);
+    if (!mem) {
+        detlog::trace_fmt("tail: commit failed base=0x%llX size=0x%zX err=%lu",
+                          static_cast<unsigned long long>(start), size, GetLastError());
+        return false;
+    }
+    detlog::trace_fmt("tail: committed base=0x%llX size=0x%zX", static_cast<unsigned long long>(start), size);
+    state::add_hidden_region(start, size);
+    return true;
+}
+
 bool restore(uint8_t* base, const uint8_t* payload_data, size_t payload_len) {
     if (!base || !payload_data || payload_len < 0x1000) return false;
     if (!resolver::layout().payload_resolved) {
@@ -150,15 +174,43 @@ bool restore(uint8_t* base, const uint8_t* payload_data, size_t payload_len) {
     std::memcpy(&count, payload_data + L.text_map, 8);
     if (count != L.unwind_count) return false;
 
+    const uint32_t mapped = L.image_size ? L.image_size : profile::IMAGE_SIZE;
+    if (profile::DECRYPTED_IMAGE_SIZE > mapped) {
+        const uint32_t tail_rva = (mapped + 0xFFFFu) & ~0xFFFFu;
+        if (!commit_tail(base, tail_rva, profile::DECRYPTED_IMAGE_SIZE)) return false;
+    }
+
     const uint8_t* text = payload_data;
     const uint8_t* unwind = payload_data + L.text_map + 8;
     const size_t unwind_len = payload_len - (static_cast<size_t>(L.text_map) + 8);
     if (unwind_len != static_cast<size_t>(L.unwind_count) * 12) return false;
 
-    return util::wr(base + L.text_rva, text, L.text_vsize, PAGE_EXECUTE_READ) &&
-           (L.text_pad == 0 ||
-            util::wr_zero(base + L.text_rva + L.text_vsize, L.text_pad, PAGE_EXECUTE_READ)) &&
-           util::wr(base + L.unwind_rva, unwind, unwind_len, PAGE_READONLY);
+    if (!util::wr(base + L.text_rva, text, L.text_vsize, PAGE_EXECUTE_READ)) {
+        detlog::trace("restore: text write failed");
+        return false;
+    }
+    if (L.text_pad != 0 && !util::wr_zero(base + L.text_rva + L.text_vsize, L.text_pad, PAGE_EXECUTE_READ)) {
+        detlog::trace("restore: text pad failed");
+        return false;
+    }
+    // Hyperion rewrites some rip-relative references into image-base-relative
+    // form (r14) and leaves the base load to a runtime patch slot that is NOP
+    // padding in the payload. Fill those slots so the restored code has r14.
+    static constexpr uint32_t kBaseLoadRvas[] = { 0x02A564B8 };
+    for (uint32_t rva : kBaseLoadRvas) {
+        uint8_t lea[7] = { 0x4C, 0x8D, 0x35, 0, 0, 0, 0 };
+        const int32_t disp = -static_cast<int32_t>(rva + 7);
+        std::memcpy(lea + 3, &disp, sizeof(disp));
+        if (!util::wr(base + rva, lea, sizeof(lea), PAGE_EXECUTE_READ)) {
+            detlog::trace_fmt("restore: base load fill failed rva=0x%X", rva);
+            return false;
+        }
+    }
+    if (!util::wr(base + L.unwind_rva, unwind, unwind_len, PAGE_READONLY)) {
+        detlog::trace_fmt("restore: unwind write failed rva=0x%X len=0x%zX", L.unwind_rva, unwind_len);
+        return false;
+    }
+    return true;
 }
 
 bool sec(uint8_t* base) {

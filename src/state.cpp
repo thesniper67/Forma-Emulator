@@ -17,6 +17,7 @@ std::atomic<uintptr_t> g_mod_base{0};
 std::atomic<size_t> g_mod_size{0};
 std::atomic<uintptr_t> g_id_tramp_base{0};
 std::atomic<size_t> g_id_tramp_size{0};
+std::atomic<bool> g_self_load{false};
 std::atomic<void*> g_firmware{nullptr};
 std::atomic<void*> g_adapters{nullptr};
 std::atomic<int64_t> g_t0{0};
@@ -219,6 +220,14 @@ void set_id_tramp(uintptr_t base, size_t size) {
 void id_tramp(uintptr_t& base, size_t& size) {
     base = g_id_tramp_base.load(std::memory_order_acquire);
     size = g_id_tramp_size.load(std::memory_order_acquire);
+}
+
+void set_self_load(bool on) {
+    g_self_load.store(on, std::memory_order_release);
+}
+
+bool self_load() {
+    return g_self_load.load(std::memory_order_acquire);
 }
 
 void set_firmware(void* func) {
