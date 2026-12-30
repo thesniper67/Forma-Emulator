@@ -112,6 +112,9 @@ struct CrashRecord {
 };
 void record_crash(uint32_t code, uint64_t rip, uint64_t base);
 bool last_crash(CrashRecord& out);
+// Appends one line to %LOCALAPPDATA%\Forma\crash.log. Written only when an
+// exception is observed, even in stealth, so post-mortem data survives.
+void crash_note(const char* text);
 
 void set_module_status(const char* status, uint32_t err);
 void write_status(const char* stage, uint32_t code, const char* detail);

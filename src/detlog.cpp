@@ -705,6 +705,30 @@ std::atomic<uint64_t> g_crash_tick{0};
 std::atomic<bool> g_crash_valid{false};
 } // namespace
 
+void crash_note(const char* text) {
+    if (!text) return;
+    wchar_t base[MAX_PATH]{};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH - 24) return;
+    wchar_t path[MAX_PATH]{};
+    swprintf_s(path, L"%s\\Forma\\crash.log", base);
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[384]{};
+    int n = std::snprintf(line, sizeof(line), "%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu %s\r\n", st.wYear, st.wMonth,
+                          st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentProcessId(), text);
+    if (n > 0) {
+        DWORD count = static_cast<DWORD>(n < static_cast<int>(sizeof(line)) ? n : static_cast<int>(sizeof(line)));
+        DWORD wrote = 0;
+        WriteFile(h, line, count, &wrote, nullptr);
+        FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+}
+
 void record_crash(uint32_t code, uint64_t rip, uint64_t base) {
     if (g_crash_valid.exchange(true, std::memory_order_acq_rel)) return;
     g_crash_code.store(code, std::memory_order_release);

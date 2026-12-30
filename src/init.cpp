@@ -343,6 +343,15 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) {
     if (!pointers || g_crash_seen.exchange(1, std::memory_order_acq_rel) != 0) {
         return EXCEPTION_EXECUTE_HANDLER;
     }
+    if (pointers->ExceptionRecord && pointers->ContextRecord) {
+        const uint64_t cbase = reinterpret_cast<uintptr_t>(state::base());
+        const uint64_t crip = pointers->ContextRecord->Rip;
+        char note[256]{};
+        std::snprintf(note, sizeof(note), "CRASH code=0x%08lX rip=0x%016llX rva=0x%llX tid=%lu",
+                      pointers->ExceptionRecord->ExceptionCode, static_cast<unsigned long long>(crip),
+                      static_cast<unsigned long long>(crip - cbase), GetCurrentThreadId());
+        detlog::crash_note(note);
+    }
     if (!pointers->ExceptionRecord || !pointers->ContextRecord) {
         detlog::fatal("crash: missing records");
         return EXCEPTION_EXECUTE_HANDLER;
@@ -365,6 +374,29 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* pointers) {
     }
     detlog::write_status("CRASH", rec->ExceptionCode, "unhandled exception");
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+LONG CALLBACK crash_veh(EXCEPTION_POINTERS* pointers) {
+    if (!pointers || !pointers->ExceptionRecord || !pointers->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const auto* rec = pointers->ExceptionRecord;
+    const DWORD code = rec->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_PRIV_INSTRUCTION && code != 0xC0000409u && code != 0xC0000374u) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    static std::atomic<int> notes{0};
+    if (notes.fetch_add(1, std::memory_order_relaxed) >= 64) return EXCEPTION_CONTINUE_SEARCH;
+    const uint64_t vbase = reinterpret_cast<uintptr_t>(state::base());
+    const uint64_t vrip = pointers->ContextRecord->Rip;
+    const uint64_t addr = rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0;
+    const uint64_t kind = rec->NumberParameters >= 1 ? rec->ExceptionInformation[0] : 0;
+    char note[256]{};
+    std::snprintf(note, sizeof(note), "VEH code=0x%08lX rip=0x%016llX rva=0x%llX tid=%lu op=%llu addr=0x%llX",
+                  code, static_cast<unsigned long long>(vrip), static_cast<unsigned long long>(vrip - vbase),
+                  GetCurrentThreadId(), static_cast<unsigned long long>(kind), static_cast<unsigned long long>(addr));
+    detlog::crash_note(note);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 DWORD WINAPI svc_report(LPVOID) {
@@ -653,7 +685,8 @@ bool prep() {
     // In stealth the crash handler cannot write anything (detlog::fatal and
     // status_file are both suppressed), so registering a UEH callback pointing
     // into the hidden module would only add an inspectable process surface.
-    if (!config::stealth()) SetUnhandledExceptionFilter(crash_filter);
+    SetUnhandledExceptionFilter(crash_filter);
+    AddVectoredExceptionHandler(1, crash_veh);
     spawn_svc_report();
     detlog::start_debug_console();
     violation::spawn();
