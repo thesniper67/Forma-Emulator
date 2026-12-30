@@ -206,6 +206,22 @@ bool restore(uint8_t* base, const uint8_t* payload_data, size_t payload_len) {
             return false;
         }
     }
+    // The Lua-App (no place) startup path assigns "GET" into a std::string
+    // whose payload displacement lands on a read-only literal table. Point that
+    // lea at a zeroed writable string object in the committed tail.
+    {
+        constexpr uint32_t kAppStringLea = 0x14E3D25;
+        constexpr uint32_t kAppStringScratch = profile::DECRYPTED_IMAGE_SIZE - 0x1000;
+        uint8_t lea[7] = { 0x48, 0x8D, 0x0D, 0, 0, 0, 0 };
+        const int32_t disp = static_cast<int32_t>(kAppStringScratch) - static_cast<int32_t>(kAppStringLea + 7);
+        std::memcpy(lea + 3, &disp, sizeof(disp));
+        uint8_t zero[32]{};
+        if (!util::wr(base + kAppStringScratch, zero, sizeof(zero), PAGE_READWRITE) ||
+            !util::wr(base + kAppStringLea, lea, sizeof(lea), PAGE_EXECUTE_READ)) {
+            detlog::trace("restore: app string lea redirect failed");
+            return false;
+        }
+    }
     if (!util::wr(base + L.unwind_rva, unwind, unwind_len, PAGE_READONLY)) {
         detlog::trace_fmt("restore: unwind write failed rva=0x%X len=0x%zX", L.unwind_rva, unwind_len);
         return false;
